@@ -41,6 +41,10 @@ import tags as aff_tags, xpost, radar_index
 import content as content_agent, growth as growth_agent
 import fees, vendor, dropship, operator_agent   # v1.70: three users + the Operator agent
 import audit, quotes, savings                    # v1.80: sourcing & margin audits, savings & cards funnel
+import custom_radar                              # v1.82: a client's own Radar on our data
+import lots as lot_valuer, season_buy, pearl_watch  # v1.83: Lot Valuer, stock-now calendar, pearl watch
+import scoreboard, ledger, decision                # v1.84: graded signals, claims ledger, Decision Cards
+import capital, simulate                           # v1.85: Capital Guard, growth simulator
 from datetime import datetime, timedelta, timezone
 from xml.etree import ElementTree as ET
 
@@ -62,7 +66,7 @@ except ImportError:
     cffi_requests = None
     HAS_CURL_CFFI = False
 
-VERSION = "1.81"        # the ONE place the version lives (digest header, log banner, Tool Watch digest)
+VERSION = "1.85"        # the ONE place the version lives (digest header, log banner, Tool Watch digest)
 IST = timezone(timedelta(hours=5, minutes=30))
 NOW_IST = datetime.now(IST)
 TODAY = NOW_IST.strftime("%Y-%m-%d")
@@ -110,6 +114,9 @@ BAD_CATEGORIES = [c.strip() for c in _cat_env.split(",") if c.strip() and not re
 CATEGORIES = ({c.strip(): DEFAULT_CATEGORIES.get(c.strip(), c.strip())
                for c in _cat_env.split(",") if c.strip() and c.strip() not in BAD_CATEGORIES}
               if _cat_env else DEFAULT_CATEGORIES) or DEFAULT_CATEGORIES
+
+PUBLIC_CATS = set(CATEGORIES)     # v1.82: what the channel, the bot and your calculator may show; custom-radar
+                                  # categories added at run time live in RADAR_SIGNALS only
 
 LISTS = {
     "bestsellers":       "https://www.amazon.in/gp/bestsellers/{slug}/",
@@ -1330,9 +1337,11 @@ def _sheet_fix_hint(exc, email):
 
 
 PICK_LINE = []          # forward-test verdict for the daily digest
+SCORE_LINES = []        # v1.84: track record + claims ledger lines for the daily digest
+BUDGET = [None, []]     # v1.85: [next-bet limit ₹ (None = no capital recorded), reasons] for cards and lots
 
 PROTECTED_TABS = {"TOOL_TICKETS", "HISTORY", "PICKS", "DETAIL_HISTORY", "GTRENDS_HISTORY", "YT_HISTORY", "SOURCING_HISTORY",
-                  "DISCOVERY", "AFF_POST_LOG", "ASKS", "OPPORTUNITIES"}
+                  "DISCOVERY", "AFF_POST_LOG", "ASKS", "OPPORTUNITIES", "PREDICTIONS"}   # v1.84: the claims ledger is append-only
 
 
 def _retry(fn, what, tries=4, fatal=()):
@@ -1894,6 +1903,22 @@ def main_sourcing():
                              "🧱" not in str(r.get("signal", "")), -calculator._num(r.get("trend_score"))))
     todo = todo[:BR_SOURCING_TOP_N]
     log(f"Calculator rows: {len(rows)} · waiting for a quote & not checked in {BR_SOURCING_RECHECK}d: {len(todo)}")
+    try:                                         # v1.82: custom-radar families (generic words), keyed R1|keyword
+        rrows = custom_radar.sourcing_rows(affiliate_store(store).read("CUSTOM_RADARS"), _radar_signals(store),
+                                           recent, int(os.environ.get("RADAR_SOURCING_PER", "5")))
+    except Exception as exc:
+        log_tb("custom radar sourcing", exc)
+        rrows = []
+    if rrows:
+        log(f"Custom radars: {len(rrows)} families to price on IndiaMART")
+    try:                                         # v1.83: families of events in their stock window, keyed S|event|family
+        srows = season_buy.sourcing_rows(TODAY, recent, int(os.environ.get("SEASON_SOURCING_PER", "4")))
+    except Exception as exc:
+        log_tb("season sourcing", exc)
+        srows = []
+    if srows:
+        log(f"Stock-now calendar: {len(srows)} families to price on IndiaMART")
+    todo = rrows + srows + todo
     if not todo:
         send_telegram(f"🏭 Bazaar Radar sourcing — nothing to check today ({len(rows)} calculator rows"
                       + (f"; {_before - len(todo)} skipped as brand/formulated/hazmat" if _before - len(todo) else "") + ").")
@@ -1912,10 +1937,10 @@ def main_sourcing():
             listings = sourcing.parse_search(html)
         except Exception as exc:                     # a layout surprise on one page skips that product only
             log_tb(f"IndiaMART parse {r['asin']}", exc)
-            _dump_debug(html, f"indiamart_{r['asin']}", "search", 1)
+            _dump_debug(html, "indiamart_" + re.sub(r"[^A-Za-z0-9_-]", "_", str(r["asin"])), "search", 1)
             continue
         if not listings:
-            _dump_debug(html, f"indiamart_{r['asin']}", "search", 1)
+            _dump_debug(html, "indiamart_" + re.sub(r"[^A-Za-z0-9_-]", "_", str(r["asin"])), "search", 1)
         est = sourcing.estimate(q, listings, amazon_price=calculator._num(r.get("price")) or None)
         fq = sourcing.fallback_query(q) if not est["ind_cost"] and not r.get("search_words") else ""
         if fq:                                            # long titles over-filter → retry with 2 words
@@ -1947,8 +1972,9 @@ def main_sourcing():
     if not sh.empty:
         sh = pd.concat([hist.astype(str), sh.astype(str)], ignore_index=True) if not hist.empty else sh
         store.write("SOURCING_HISTORY", sh)
-    if updates:
-        store.update_calculator([], updates)
+    cupd = [u for u in updates if "|" not in str(u["asin"])]          # radar families never touch the calculator
+    if cupd:
+        store.update_calculator([], cupd)
     found = [(r, e) for r, e in summary if e["ind_cost"]]
     seen0 = sum(1 for _, e in summary if e["listings_seen"] == 0)
     diag = ""
@@ -2481,6 +2507,218 @@ def savings_slot(astore, targets, glinks, plog_new):
     return rows
 
 
+def _ledger_pass(store, hist, signals, ix, sb):
+    """v1.84 daily: record today's claims (bot index 'lasting' lists, exit warnings), grade the ones that are due,
+    trim, write. → (ledger, added, resolved)."""
+    led = ledger.frame(store.read("PREDICTIONS"))
+    claims = (ledger.from_index(ix, TODAY, sb, VERSION) if ix else []) + ledger.from_exits(signals, TODAY, sb, version=VERSION)
+    led, added = ledger.record(led, claims)
+    led, resolved = ledger.resolve(led, hist, TODAY, kinds=("lasting_14", "falling_14", "decision_go_14"))
+    led = ledger.trim(led, TODAY)
+    store.write("PREDICTIONS", led)
+    SCORE_LINES.append(ledger.owner_line(ledger.summary(led)))
+    return led, added, resolved
+
+
+def _anchors(store, hist):
+    """Sales-curve anchors: ranks seen on the same day as Amazon's 'bought in past month' (product pages + manual)."""
+    try:
+        import estimate
+        bs = estimate.best_rank_table(hist)
+        return estimate.anchors(bs, store.read("DETAIL_HISTORY"), store.read("SALES_ANCHORS"))
+    except Exception as exc:
+        log_tb("sales anchors", exc)
+        return None
+
+
+def _decision_pass(store, astore, signals, requests_=(), nightly=True, qdf=None, audits=None, lots_df=None):
+    """v1.84 Operator: Decision Cards for /decide requests (with a file) and tonight's 5 best candidates (text);
+    GO cards become claims in the ledger; lot sell-through predictions are recorded and graded. → (cards, lines)."""
+    sig = _radar_signals(store, signals)
+    sb = scoreboard.from_rows(store.read("SCOREBOARD"))
+    ic = ind_costs_from(store)
+    want = list(dict.fromkeys([a for a, _ in requests_]))
+    given = {a: c for a, c in requests_ if c is not None}
+    pool = want + ([a for a in decision.candidates(sig, ic, 5) if a not in want] if nightly else [])
+    if not pool and lots_df is None:
+        return [], []
+    hist = store.read(SHEET_HISTORY) if pool else pd.DataFrame()
+    anc = _anchors(store, hist) if pool else None
+    cards, lines, claims = [], [], []
+    os.makedirs(LOCAL_OUT_DIR, exist_ok=True)
+    for a in pool:
+        try:
+            k = decision.card(a, sig, TODAY, sb, anc, qdf, audits, ic, given.get(a), quotes, CATEGORIES,
+                              budget=BUDGET[0], budget_reasons=BUDGET[1])
+        except Exception as exc:
+            log_tb(f"decision {a}", exc)
+            continue
+        cards.append(k)
+        if a in want:
+            p = os.path.join(LOCAL_OUT_DIR, f"decision_{a}_{TODAY}.html")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(decision.html(k))
+            send_telegram_document(p, f"🧭 {a}: {k['verdict']} (grade {k.get('grade', '–')}) — {k['why'][:150]}")
+        if k["verdict"].startswith("GO"):
+            l = (sb or {}).get("rules", {}).get("lasting", {})
+            claims.append(ledger.claim("decision_go_14", a, TODAY, signals_cat(sig, a), l.get("rate"), l.get("lo"), l.get("hi"),
+                                       evidence=k["why"][:100], source="decision card", version=VERSION))
+    if lots_df is not None and len(lots_df):
+        for _, r in lots_df[lots_df["status"].isin(["won", "sold", "closed"])].iterrows():
+            if r.get("bought_on") and r.get("pred_sell"):
+                made = str(r["bought_on"])[:10]
+                claims.append(ledger.claim("lot_sell_30", r["lot_id"], made, "", float(r["pred_sell"]),
+                                           evidence=f"walk-away ₹{r.get('max_bid', '')}", source="lot valuer", version=VERSION))
+    if claims or lots_df is not None:
+        led = ledger.frame(store.read("PREDICTIONS"))
+        led, added = ledger.record(led, claims)
+        led, res = ledger.resolve(led, None, TODAY, lots=lots_df, kinds=("lot_sell_30",))
+        if added or res:
+            store.write("PREDICTIONS", led)
+        lines.append(ledger.owner_line(ledger.summary(led)))
+    return cards, lines
+
+
+def signals_cat(sig, asin):
+    s = sig[sig["asin"].astype(str) == asin] if sig is not None and len(sig) else pd.DataFrame()
+    return str(s.iloc[0]["category_slug"]) if len(s) and "category_slug" in s else ""
+
+
+def _lot_pass(store, lots_df, lot_lines, radars, signals, acts=()):
+    """v1.83: value every open or held lot against public + client-radar signals; send the sheets asked for (and every
+    new lot's), email a client's Lot Check only on /lot L1 send. → (lots, valuations, lines for the owner)."""
+    lots_df = lot_valuer.frame(lots_df)
+    live = lots_df[lots_df["status"].isin(lot_valuer.OPEN + lot_valuer.HELD)]
+    want = {lid for k, lid in acts if k == "sheet"}
+    send = {lid for k, lid in acts if k == "send"}
+    if live.empty and not (want or send):
+        return lots_df, [], []
+    sig = _radar_signals(store, signals)
+    out, lines = [], []
+    os.makedirs(LOCAL_OUT_DIR, exist_ok=True)
+    for i, r in lots_df.iterrows():
+        lid = r["lot_id"]
+        if r["status"] not in lot_valuer.OPEN + lot_valuer.HELD and lid not in want | send:
+            continue
+        try:
+            v = lot_valuer.value(r, lot_valuer.lines_for(lot_lines, lid), sig, TODAY, lots_df, radars,
+                                 budget=BUDGET[0] if r["status"] in lot_valuer.OPEN else None, budget_reasons=BUDGET[1])
+        except Exception as exc:
+            log_tb(f"lot {lid}", exc)
+            continue
+        if r["status"] in lot_valuer.OPEN:      # a bought lot keeps the valuation it was bought on
+            lots_df.loc[i, ["max_bid", "nrv", "pred_sell", "units", "verdict"]] = [
+                f"{v['max_bid']:.0f}", f"{v['nrv']:.0f}", f"{v['pred_sell']:.4f}", str(v["units"]), v["verdict"]]
+        elif not r["units"]:
+            lots_df.loc[i, "units"] = str(v["units"])
+        out.append(v)
+        if lid in want:
+            p = lot_valuer.sheet(v, os.path.join(LOCAL_OUT_DIR, f"lot_{lid}_{TODAY}.xlsx"))
+            send_telegram_document(p, f"📦 {lid} {r['name']}: {v['verdict']} — {v['why'][:120]}. Change the Assumptions sheet to test yours.")
+        if lid in send and r["email"]:
+            page = lot_valuer.client_html(v, VENDOR_REPLY_TO)
+            try:
+                if vendor.smtp_ready():
+                    vendor.send_email(r["email"], f"Lot check: {r['name']} — {TODAY}", page, "")
+                    lines.append(f"📦 {lid} lot check emailed to {r['email']}")
+                else:
+                    hp = os.path.join(LOCAL_OUT_DIR, f"lotcheck_{lid}_{TODAY}.html")
+                    with open(hp, "w", encoding="utf-8") as fh:
+                        fh.write(page)
+                    send_telegram_document(hp, f"📦 {lid}: client lot check (SMTP not set — forward it to {r['email']}).")
+            except Exception as exc:
+                lines.append(f"⚠️ {lid}: email failed ({exc})")
+    return lots_df, out, lines
+
+
+def _season_trends(kws):
+    """5-year Google Trends India for each family → rows for SEASON_TRENDS (status 'unmeasured' when Google has no data)."""
+    pt = _tw_client()
+    rows = []
+    if pt is None:
+        return rows
+    for kw in kws:
+        def one(kw=kw):
+            pt.build_payload([kw], timeframe="today 5-y", geo="IN", cat=0)
+            return pt.interest_over_time()
+        ok, df = _tw_retry(one, f"5-year '{kw}'")
+        time.sleep(7 + random.uniform(0, 4))
+        if not ok:
+            continue
+        rows.append({"kw": kw, "fetched": TODAY, **season_buy.trend_shape(df, kw)})
+    return rows
+
+
+def split_public(signals):
+    """→ (public signals, custom-radar-only signals) by PUBLIC_CATS."""
+    if signals is None or signals.empty or "category_slug" not in signals:
+        return signals, pd.DataFrame()
+    priv = ~signals["category_slug"].astype(str).isin(PUBLIC_CATS)
+    return signals[~priv].copy(), signals[priv].copy()
+
+
+def _radar_signals(store, signals=None):
+    """Public signals + the custom-radar categories' signals (RADAR_SIGNALS) — for client radars only."""
+    pub = store.read("TREND_SIGNALS") if signals is None else signals
+    priv = store.read("RADAR_SIGNALS")
+    if priv is None or priv.empty:
+        return pub
+    return pd.concat([pub, priv], ignore_index=True) if pub is not None and not pub.empty else priv
+
+
+def _radar_pass(store, astore, radars, qdf, signals, hist=None, send=(), weekly=False):
+    """v1.82: analyse every open custom radar; email the ones asked for (/radar R1 send) and, on Mondays, every paid
+    radar whose first report you already sent yourself (you always see a client's first report before they do).
+    → (radars, analyses, lines for the owner)."""
+    radars = custom_radar.frame(radars)
+    open_r = radars[radars["status"].isin(custom_radar.OPEN)]
+    if open_r.empty:
+        return radars, [], []
+    hist = store.read(SHEET_HISTORY) if hist is None else hist
+    signals = _radar_signals(store, signals)
+    ic = ind_costs_from(store)
+    rlog = astore.read("RADAR_LOG")
+    names = {**custom_radar.categories_needed(radars), **CATEGORIES}
+    out, lines, logged = [], [], []
+    os.makedirs(LOCAL_OUT_DIR, exist_ok=True)
+    for i, r in open_r.iterrows():
+        rid = r["radar_id"]
+        try:
+            a = custom_radar.analyse(r, signals, hist, ic, qdf, TODAY, names, rlog, quotes)
+        except Exception as exc:
+            log_tb(f"radar {rid}", exc)
+            continue
+        out.append(a)
+        due = rid in send or (weekly and r["paid"] == "yes" and r["email"] and r["last_sent"])
+        if not (due or weekly):
+            continue
+        page = custom_radar.client_html(a, lambda p, q, c: quotes.rfq_message(p, q, c), VENDOR_REPLY_TO)
+        path = os.path.join(LOCAL_OUT_DIR, f"radar_{rid}_{TODAY}.html")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(page)
+        if not due:
+            why = ("not paid" if r["paid"] != "yes" else "no email" if not r["email"] else "first report: you send it")
+            send_telegram_document(path, f"📡 {rid} {r['client']}: this week's report — not sent ({why}). "
+                                         f"/radar {rid} send emails it.")
+            continue
+        try:
+            if vendor.smtp_ready() and r["email"]:
+                vendor.send_email(r["email"], f"{r['client']}: your Radar — {TODAY}", page, "")
+                lines.append(f"📡 {rid} report emailed to {r['email']}")
+            else:
+                send_telegram_document(path, f"📡 {rid} {r['client']}: report (SMTP not set — forward it to {r['email']}).")
+                lines.append(f"📡 {rid} report sent to you to forward")
+            radars.at[i, "last_sent"] = TODAY
+            logged += custom_radar.log_rows(a)
+        except Exception as exc:
+            log_tb(f"radar email {rid}", exc)
+            lines.append(f"⚠️ {rid}: email failed ({exc})")
+    if logged:
+        new = pd.DataFrame(logged).astype(str)
+        astore.write("RADAR_LOG", pd.concat([rlog.astype(str), new], ignore_index=True) if not rlog.empty else new)
+    return radars, out, lines
+
+
 def main_operator():
     """Nightly (and /refresh): owner commands → growth counts → payments → pilots → one Live Floor report."""
     log(f"🟢 BAZAAR RADAR v{VERSION} — operator · {NOW_IST.strftime('%Y-%m-%d %H:%M')} IST")
@@ -2499,6 +2737,13 @@ def main_operator():
     audits = audit.frame(astore.read("AUDITS"))
     qdf = audit.frame(astore.read("QUOTES"), quotes.QUOTE_COLS)
     squeue = savings.frame(astore.read("SAVINGS_QUEUE"))
+    radars = custom_radar.frame(astore.read("CUSTOM_RADARS"))
+    radar_send = []
+    lots_df = lot_valuer.frame(astore.read("LOTS"))
+    lot_lines = lot_valuer.frame(astore.read("LOT_LINES"), lot_valuer.LINE_COLS)
+    lot_acts = []
+    decide_req = []
+    cash_df = capital.frame(astore.read("CASH"))
     rzp = vendor.Razorpay()
     sender = vendor._sender()
     audit_acts = []
@@ -2520,6 +2765,24 @@ def main_operator():
             elif cmd == "money":
                 rows, reply = operator_agent.money_command(args, TODAY)
                 money = operator_agent.add_money(money, rows)
+            elif cmd == "radar" or (cmd == "quote" and args and re.fullmatch(r"R\d+", args[0], re.I)):
+                a2 = args if cmd == "radar" else [args[0], "quote"] + args[1:]
+                radars, qdf, reply, racts = custom_radar.command(radars, qdf, a2, TODAY, quotes)
+                radar_send += [rid for k, rid in racts if k == "send"]
+            elif cmd == "lot":
+                lots_df, lot_lines, reply, la = lot_valuer.command(lots_df, lot_lines, ev.get("text", ""), TODAY)
+                lot_acts += la
+            elif cmd in ("seed", "spend", "earn", "withdraw", "close"):
+                cash_df, reply = capital.command(cash_df, cmd, args, TODAY)
+            elif cmd == "decide":
+                asin_ = next((m.group(1) for m in [re.search(r"\b(B0[A-Z0-9]{8})\b", " ".join(args).upper())] if m), None)
+                cost_ = next((float(x.split("=", 1)[1].replace(",", "")) for x in args if x.lower().startswith("cost=")
+                              and re.fullmatch(r"[\d.,]+", x.split("=", 1)[1])), None)
+                if asin_:
+                    decide_req.append((asin_, cost_))
+                    reply = f"Decision Card for {asin_} on this run" + (f" (your cost ₹{cost_:,.0f})" if cost_ else "")
+                else:
+                    reply = "Use: /decide <Amazon.in link or ASIN> [cost=250]"
             elif cmd in ("audit", "quote"):
                 audits, qdf, reply, acts = audit.command(audits, qdf, [cmd] + args, TODAY, rzp=rzp, sender=sender)
                 audit_acts += acts
@@ -2531,6 +2794,18 @@ def main_operator():
         processed.append(f"{ev.get('text', '')[:60]} → {str(reply).splitlines()[0][:100]}")
         new_done.append(ev["k"])
     for up in uploads:
+        if str(up.get("caption", "")).strip().lower().startswith("/lot"):      # v1.83: a lot list as CSV / XLSX / PDF
+            import base64
+            data = base64.b64decode(up["b64"]) if up.get("b64") else up.get("text", "")
+            got, why = lot_valuer.parse_file(up.get("name", ""), data)
+            if got:
+                lots_df, lot_lines, reply, la = lot_valuer.command(lots_df, lot_lines, up["caption"], TODAY, file_lines=got)
+                lot_acts += la
+                processed.append(f"{up.get('name', 'file')} → {reply.splitlines()[0][:100]}")
+            else:
+                notes.append(f"⚠️ {up.get('name', 'the file')}: {why}")
+            new_done.append(up["k"])
+            continue
         rows = operator_agent.parse_upload(up.get("text", ""), up.get("caption", ""), up["k"][3:13] or TODAY,
                                            TAGS, growth_agent.parse_assoc)
         if rows:
@@ -2541,6 +2816,28 @@ def main_operator():
             notes.append(f"⚠️ Could not read {up.get('name', 'the file')}: send the tracking-ID summary report as CSV")
         new_done.append(up["k"])
     crm, pay_lines = vendor.payment_actions(crm, TODAY, rzp)
+    try:
+        radars, r_an, r_lines = _radar_pass(store, astore, radars, qdf, signals, send=radar_send)
+    except Exception as exc:
+        log_tb("custom radars", exc)
+        r_an, r_lines = [], [f"⚠️ custom radars failed: {exc}"]
+    try:                                         # v1.85: one cash view and the next-bet limit, before any bet is sized
+        cap_st = capital.status(capital.flows(cash_df, audits, money, lots_df))
+        BUDGET[:] = [cap_st["max_bet"] if cap_st["seed"] else None, cap_st["reasons"]]
+    except Exception as exc:
+        log_tb("capital guard", exc)
+        cap_st = None
+        BUDGET[:] = [None, []]
+    try:
+        lots_df, l_vals, l_lines = _lot_pass(store, lots_df, lot_lines, radars, signals, lot_acts)
+    except Exception as exc:
+        log_tb("lot valuer", exc)
+        l_vals, l_lines = [], [f"⚠️ lot valuer failed: {exc}"]
+    try:
+        d_cards, d_lines = _decision_pass(store, astore, signals, decide_req, True, qdf, audits, lots_df)
+    except Exception as exc:
+        log_tb("decision cards", exc)
+        d_cards, d_lines = [], [f"⚠️ decision cards failed: {exc}"]
     audits = audit.enrich(audits, signals)
     audits, alines = audit.payments(audits, TODAY, rzp)
     # build / deliver requested audits (files to you first; to the client only on /audit deliver)
@@ -2629,7 +2926,18 @@ def main_operator():
            "x_line": (f"X: {int(mtd(xp))} posts this month, ${mtd(xs):.2f}" if len(xp) else ""),
            "goal_line": gline, "arms": arms, "tier": tier, "subs": nsubs, "pay_lines": pay_lines, "pilots": pil,
            "shortlist_n": int((sl["date"] == sl["date"].max()).sum()) if not sl.empty and "date" in sl else 0,
-           "processed": processed, "notes": notes, "crm": crm, "report_age": rep_age}
+           "processed": processed, "notes": notes, "crm": crm, "report_age": rep_age,
+           "radar_lines": [operator_agent.radar_line(a) for a in r_an] + r_lines,
+           "lot_lines": [operator_agent.lot_line(v) for v in l_vals] + l_lines,
+           "score_lines": [l for l in scoreboard.owner_lines(scoreboard.from_rows(store.read("SCOREBOARD")) or {"cohorts": 0, "rules": {}})[:1]]
+                          + d_lines,
+           "card_lines": [f"{k['verdict']}: {k.get('title', k['asin'])[:45]} — {k['why'][:90]}" for k in d_cards[:5]],
+           "cash_text": capital.owner_text(cap_st, _esc) if cap_st else "",
+           "cash_frozen": bool(cap_st and cap_st["frozen"]),
+           "lot_steps": [f"{v['lot'].get('lot_id')} {v['lot'].get('name', '')}: stop rule — {v['stop']['state']}"
+                         for v in l_vals if v.get("stop") and not v["stop"]["met"] and v["stop"]["day"] >= lot_valuer.STOP_DAYS],
+           "radar_steps": [f"{a['rid']} {a['radar'].get('client', '')}: {x}" for a in r_an
+                           for x in [y for y in a["steps"] if not y.startswith("History is building")][:1]]}
     text = _fit(operator_agent.floor(ctx, _esc))
     leads_txt = _fit(operator_agent.leads_message(crm, _briefs_for(signals, None, set(crm.loc[crm["status"] == "new", "category"])),
                                                   vendor.outreach, vendor.contact_links, _esc))
@@ -2647,6 +2955,14 @@ def main_operator():
         astore.write("QUOTES", qdf)
     if len(squeue):
         astore.write("SAVINGS_QUEUE", squeue)
+    if len(radars):
+        astore.write("CUSTOM_RADARS", radars)
+    if len(lots_df):
+        astore.write("LOTS", lots_df)
+    if len(cash_df):
+        astore.write("CASH", cash_df)
+    if len(lot_lines):
+        astore.write("LOT_LINES", lot_lines)
     if new_done:
         nd = pd.DataFrame({"key": new_done, "at": NOW_IST.strftime("%Y-%m-%d %H:%M")})
         astore.write("OPERATOR_DONE", pd.concat([done_df, nd], ignore_index=True) if not done_df.empty else nd)
@@ -2675,7 +2991,18 @@ def main_operator():
     except Exception as exc:
         log_tb("promo kit", exc)
         promo_txt = ""
-    pushed = worker_push(floor=text, leads=leads_txt, ready=ready, audits=audits_txt, queue=_fit(queue_txt), promo=promo_txt)
+    radars_txt = _fit(custom_radar.radars_message(r_an, _esc))
+    lots_txt = _fit(lot_valuer.lots_message(l_vals, _esc))
+    cards_txt = _fit(decision.cards_message(d_cards, _esc))
+    try:                                         # v1.85: the 12-month simulator on our own numbers where they exist
+        sim_a, sim_notes = simulate.calibrate(cap_st, audits, money)
+        plan_txt = _fit(simulate.text(sim_a, sim_notes, _esc)[0])
+    except Exception as exc:
+        log_tb("simulator", exc)
+        plan_txt = ""
+    cash_txt = _fit(capital.owner_text(cap_st, _esc)) if cap_st else ""
+    pushed = worker_push(floor=text, leads=leads_txt, ready=ready, audits=audits_txt, queue=_fit(queue_txt), promo=promo_txt,
+                         radars=radars_txt, lots=lots_txt, cards=cards_txt, cash=cash_txt, plan=plan_txt)
     log(f"Operator: {len(events)} commands, {len(uploads)} uploads, {len(pay_lines)} payment lines, "
         f"{len(pil)} pilots; pushed to the bot: {pushed}")
 
@@ -2738,9 +3065,56 @@ def main_vendor():
         old = astore.read("DS_SHORTLIST")
         astore.write("DS_SHORTLIST", pd.concat([old, dsdf], ignore_index=True) if not old.empty else dsdf)
     astore.write("VENDOR_CRM", crm)
+    try:                                         # v1.83: stock-now calendar (with 5-year Trends sizes) and pearl watch
+        cache = astore.read("SEASON_TRENDS")
+        evs = season_buy.events(TODAY)
+        fresh = _season_trends(season_buy.to_refresh(cache, TODAY, evs))
+        if fresh:
+            old = cache[~cache["kw"].astype(str).isin([r["kw"] for r in fresh])] if cache is not None and len(cache) else pd.DataFrame()
+            cache = pd.concat([old, pd.DataFrame(fresh).astype(str)], ignore_index=True)
+            astore.write("SEASON_TRENDS", cache)
+        cal_txt = season_buy.text(season_buy.build(TODAY, cache, ind_costs_from(store),
+                                                   hist["title"].astype(str).tolist() if "title" in hist else []), _esc)
+        send_telegram(_fit(cal_txt))
+    except Exception as exc:
+        log_tb("stock-now calendar", exc)
+        cal_txt = ""
+    try:
+        srcs = [u for u in os.environ.get("PEARL_SOURCES", "").split(",") if u.strip()]
+        seen_df = astore.read("PEARL_SEEN")
+        seen = set(seen_df["url"].astype(str)) if seen_df is not None and "url" in seen_df else set()
+        words = [w.strip() for w in os.environ.get("PEARL_WORDS", "").split(",") if w.strip()] or pearl_watch.DEFAULT_WORDS
+        words += [k for _, r in custom_radar.frame(astore.read("CUSTOM_RADARS")).iterrows()
+                  if r["status"] in custom_radar.OPEN for k in custom_radar.keywords(r)]
+        def _get(u):
+            resp = requests.get(u, timeout=30, headers={"User-Agent": "Mozilla/5.0 (OneZero pearl watch; public notices)"})
+            return resp.status_code, resp.content
+        found, probs = pearl_watch.sweep(srcs, seen, words, _get, TODAY) if srcs else ([], [])
+        pearl_txt = pearl_watch.message(found, probs, _esc) if srcs else (
+            "🔎 Pearl watch is off: set PEARL_SOURCES to public auction-notice pages (comma-separated).")
+        if found:
+            new = pd.DataFrame([{"url": f["url"], "first_seen": TODAY, "title": f["title"], "hits": len(f["hits"]),
+                                 "skip": f["skip"]} for f in found]).astype(str)
+            astore.write("PEARL_SEEN", pd.concat([seen_df.astype(str), new], ignore_index=True)
+                         if seen_df is not None and len(seen_df) else new)
+        if srcs:
+            send_telegram(_fit(pearl_txt))
+    except Exception as exc:
+        log_tb("pearl watch", exc)
+        pearl_txt = ""
     leads_txt = _fit(operator_agent.leads_message(crm, briefs, vendor.outreach, vendor.contact_links, _esc))
-    worker_push(leads=leads_txt)
+    worker_push(leads=leads_txt, season=_fit(cal_txt), pearls=_fit(pearl_txt))
+    try:                                         # v1.82: weekly client radars
+        qdf = audit.frame(astore.read("QUOTES"), quotes.QUOTE_COLS)
+        radars, r_an, r_lines = _radar_pass(store, astore, astore.read("CUSTOM_RADARS"), qdf, signals, hist=hist, weekly=True)
+        if len(radars):
+            astore.write("CUSTOM_RADARS", radars)
+    except Exception as exc:
+        log_tb("custom radars", exc)
+        r_an, r_lines = [], [f"⚠️ custom radars failed: {exc}"]
     tier = vendor.tier(crm)
+    if r_an or r_lines:
+        send_telegram("📡 <b>Custom radars</b>\n" + "\n".join(_esc(l) for l in r_lines or ["previews sent above"]))
     send_telegram(f"🏪 <b>Vendor run — {TODAY}</b>\n"
                   f"Radar sent to {sent} paying seller(s) by email" + (f"; {len(forwarded)} to forward: {_esc(', '.join(forwarded))}" if forwarded else "")
                   + f"\n{n_new} new lead(s) — /leads in the bot has their messages ready.\nSellers: {_esc(tier['verdict'])}")
@@ -3792,6 +4166,15 @@ def main():
     t0 = time.time()
     store = Store()
     written = {}
+    try:                                         # v1.82: categories an open custom radar needs join today's fetch
+        _need = custom_radar.categories_needed(affiliate_store(store).read("CUSTOM_RADARS"))
+        _add = [k for k in _need if k not in CATEGORIES][:custom_radar.MAX_EXTRA_CATS]
+        for k in _add:
+            CATEGORIES[k] = _need[k]
+        if _add:
+            log(f"Custom radars add {len(_add)} categories: {', '.join(_add)}")
+    except Exception as exc:
+        log_tb("custom radar categories", exc)
 
     try:
         _h_prior = store.read(SHEET_HISTORY)
@@ -3835,6 +4218,11 @@ def main():
         except Exception as exc:
             log_tb("pick tracking", exc)
         signals = compute_signals(hist, frames)
+        signals, _priv = split_public(signals)   # v1.82: a client's categories never reach public posts, the bot or your calculator
+        written["RADAR_SIGNALS"] = store.write("RADAR_SIGNALS", _priv if len(_priv) else
+                                               pd.DataFrame([{"asin": "", "title": "", "category_slug": ""}]))   # never stale
+        if len(_priv):
+            log(f"Custom-radar categories: {len(_priv)} products kept out of public signals")
         heat = category_heat(signals)
         written["TREND_SIGNALS"] = store.write("TREND_SIGNALS", signals)
         written["CATEGORY_HEAT"] = store.write("CATEGORY_HEAT", heat)
@@ -3883,13 +4271,34 @@ def main():
     except Exception as exc:
         log_tb("compliance flags", exc)
 
+    # ── v1.84: how often have our signals been right? (graded on our own history, no look-ahead)
+    _sb, _ix = None, None
+    try:
+        if "hist" in locals() and hist is not None and not hist.empty:
+            _sb = scoreboard.board(hist, TODAY)
+            written["SCOREBOARD"] = store.write("SCOREBOARD", pd.DataFrame(scoreboard.rows(_sb)).astype(str))
+            archive_today("scoreboard", pd.DataFrame(scoreboard.rows(_sb)))
+            SCORE_LINES.extend(scoreboard.owner_lines(_sb))
+    except Exception as exc:
+        log_tb("scoreboard", exc)
+
     # ── v1.60: the shopper bot's daily index (the archive step pushes it to the data-archive branch)
     try:
         if not signals.empty:
             _ix = radar_index.build(signals, hist, TODAY, CATEGORIES, version=VERSION)
+            if _sb is not None:
+                _ix["trust"] = scoreboard.public_line(_sb)          # v1.84: /trust in the bot
             log(f"Bot index: {len(_ix['items'])} products → {radar_index.write(_ix, LOCAL_OUT_DIR)}")
     except Exception as exc:
         log_tb("bot index", exc)
+
+    # ── v1.84: the claims ledger — record what the bot and the exit watch say today, grade what is due
+    try:
+        if "hist" in locals() and hist is not None and not hist.empty:
+            led, added, resolved = _ledger_pass(store, hist, signals, _ix, _sb)
+            log(f"Claims ledger: +{added} claims, {resolved} graded, {len(led)} rows")
+    except Exception as exc:
+        log_tb("claims ledger", exc)
 
     # ── YouTube review-video check (optional, needs YOUTUBE_API_KEY)
     try:
@@ -4011,6 +4420,8 @@ def main():
                 lines.append("  <i>" + _esc(_fl) + "</i>")
         except Exception as exc:
             log_tb("fader rates", exc)
+    for _sl in SCORE_LINES:                     # v1.84: track record + ledger
+        lines.append(_sl)
     if BAD_CATEGORIES:
         lines.append(f"⚠️ <b>Ignored in BR_CATEGORIES:</b> {_esc(', '.join(BAD_CATEGORIES))} — these are search words, "
                      f"not Amazon category slugs. Move them to <b>BR_SEED_KEYWORDS</b>.")

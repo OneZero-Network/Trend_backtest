@@ -209,7 +209,7 @@ const HELP = "Send me any Amazon.in product link (or its ASIN) and I'll tell you
   "how many of the last 14 days it was on the list, its rank now and a week ago, and whether it is climbing or slipping.\n\n" +
   "/top — lasting bestsellers by category\n/watch <link> — tell me when it starts slipping · /watching · /unwatch\n" +
   "<b>Sellers</b>: /sell <link> — certification and weight hints · /margin <price> <supplier cost> [kg] — 2026 Amazon fees\n" +
-  "/pro — sellers: supplier quotes and margin audits\n\nObserved data only: no prices, no forecasts.";
+  "/pro — sellers: supplier quotes and margin audits\n/trust — how often our calls were right\n\nObserved data only: no prices, no forecasts.";
 
 async function kvInc(env, key, ttl) {
   if (!env.RADAR_KV) return;
@@ -266,6 +266,11 @@ export async function reply(update, env, fetchFn = fetch) {
   if (/^\/(start|help)\b/i.test(cmd)) { out = HELP; kind = "help"; }
   else if (/^\/top\b/i.test(cmd)) { out = topList(await loadIndex(env, fetchFn), arg, env); kind = "top"; }
   else if (/^\/margin\b/i.test(cmd)) { out = marginReply(arg); kind = "margin"; }
+  else if (/^\/trust\b/i.test(cmd)) {                       // v1.84: how often we were right, graded automatically
+    const ix = await loadIndex(env, fetchFn);
+    out = (ix.trust || "📊 Our track record is still building: every 'lasting' call is graded 14 days later.") + footer(env);
+    kind = "trust";
+  }
   else if (/^\/sell\b/i.test(cmd)) {
     kind = "sell";
     const a = await extractAsin(arg, fetchFn);
@@ -347,7 +352,7 @@ async function handleSetup(u, env) {
 // ══════════════════════════════════════════════════════════════════════
 // v1.70 OWNER DESK — the owner runs the business from the bot; the Operator (GitHub Actions) does the work
 // ══════════════════════════════════════════════════════════════════════
-const OWNER_QUEUE = /^\/(lead|pilot|order|cancel|return|money|audit|quote|deal|card)\b/i;
+const OWNER_QUEUE = /^\/(lead|pilot|order|cancel|return|money|audit|quote|deal|card|radar|lot|decide|seed|spend|earn|withdraw|close)\b/i;   // /lots (read) does not match   // /radars (read) does not match
 const OWNER_HELP = "🛠 <b>Owner desk</b>\n/floor — tonight's Live Floor report\n/leads — sellers to contact, messages ready\n" +
   "/lead L1a2b contacted | replied | call | no | stop | paid pilot | email a@b.in | note …\n" +
   "/pilot add B0XXXXXXXX 210 · /pilot ready · /pilot stop P1\n/order P1 2 499 · /cancel P1 1 · /return P1 1\n" +
@@ -357,6 +362,12 @@ const OWNER_HELP = "🛠 <b>Owner desk</b>\n/floor — tonight's Live Floor repo
   "/audit hours A1 2 · /audit build A1 · /audit deliver A1 · /audits — open audits with RFQ text\n" +
   "/deal <EarnKaro link> <one line> · /card <link> <card name> | <one line> · /queue — what is waiting\n" +
   "/promo — a cross-promo message for a partner channel, with its own tracked join link\n" +
+  "/decide <link> [cost=250] — Decision Card: what, how many, from whom, how much, until when, where · /cards — tonight's best\n" +
+  "/seed 10000 · /spend <₹> <lane> <ref> <note> · /earn <₹> <lane> <ref> · /close stock <ref> · /cash · /plan — capital rules + 12-month simulator\n" +
+  "/lot new <name> | asking=50000 source=customs·returns·surplus channel=meesho handling= freight= — then one line per item " +
+  "(or send a CSV/XLSX/PDF with that as the caption) · /lot L1 won 42000 · sold 30 9000 · /lots · /season · /pearls\n" +
+  "/radar new <client> | consumables · brokerage · refurb · service | kw1, kw2 [| budget=50000 terms=45 email=…] · " +
+  "/radar R1 quote <supplier> for=\"<kw>\" price= moq= written=yes · /radar R1 calls 1 · /radar R1 send · /radars — client radars\n" +
   "Send the Associates tracking-ID report as a CSV file (dates in the caption)\n" +
   "/refresh — run the Operator now";
 const MAX_UPLOAD = 2 * 1024 * 1024;
@@ -373,20 +384,33 @@ async function queue(env, kind, obj) {
   return k;
 }
 
-async function readUpload(env, doc, fetchFn) {
+async function readUpload(env, doc, fetchFn, binary = false) {
   const token = env.BOT_TOKEN || env.TG_BOT_TOKEN;
   if ((doc.file_size || 0) > MAX_UPLOAD) throw new Error("file is over 2 MB");
   const meta = await (await fetchFn(`https://api.telegram.org/bot${token}/getFile?file_id=${encodeURIComponent(doc.file_id)}`)).json();
   if (!meta.ok) throw new Error(meta.description || "getFile failed");
   const r = await fetchFn(`https://api.telegram.org/file/bot${token}/${meta.result.file_path}`);
-  return await r.text();
+  if (!binary) return await r.text();
+  const bytes = new Uint8Array(await r.arrayBuffer());              // v1.83: XLSX / PDF lot lists travel as base64
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
 }
 
 export async function ownerDesk(msg, env, fetchFn = fetch) {
   if (msg.document) {
     if (!env.RADAR_KV) return "Uploads need the RADAR_KV namespace (see wrangler.toml).";
     const name = msg.document.file_name || "report";
-    if (!/\.(csv|tsv|txt)$/i.test(name)) return `I read CSV, TSV or TXT reports. ${esc(name)} was not saved.`;
+    const isLot = /^\/lot\b/i.test((msg.caption || "").trim());
+    if (isLot && /\.(xlsx|xlsm|pdf)$/i.test(name)) {
+      try {
+        const b64 = await readUpload(env, msg.document, fetchFn, true);
+        await queue(env, "up", { name, caption: msg.caption || "", b64 });
+        return `📥 Got the lot list ${esc(name)}. The Operator values it tonight, or now with /refresh.`;
+      } catch (e) { return `Could not read ${esc(name)}: ${esc(e.message)}`; }
+    }
+    if (!/\.(csv|tsv|txt)$/i.test(name)) return isLot ? `Lot lists: CSV, TXT, XLSX or PDF. ${esc(name)} was not saved.`
+                                                        : `I read CSV, TSV or TXT reports. ${esc(name)} was not saved.`;
     try {
       const text = await readUpload(env, msg.document, fetchFn);
       await queue(env, "up", { name, caption: msg.caption || "", text });
@@ -400,6 +424,13 @@ export async function ownerDesk(msg, env, fetchFn = fetch) {
     return f ? f.slice(0, 4000) : "No Live Floor report yet. It arrives after the 22:00 run, or now with /refresh.";
   }
   for (const [rx, key, empty] of [[/^\/promo\b/i, "promo", "The cross-promo kit arrives with the next Operator run (/refresh)."],
+                                  [/^\/radars\b/i, "radars", "No client radars yet: /radar new <client> | consumables | kw1, kw2"],
+                                  [/^\/lots\b/i, "lots", "No lots yet: /lot new <name> | asking=50000 source=returns, then one line per item"],
+                                  [/^\/cards\b/i, "cards", "No Decision Cards yet: they come with the 22:00 run, or /decide <link>."],
+                                  [/^\/cash\b/i, "cash", "No cash view yet: /seed 10000, then /refresh."],
+                                  [/^\/plan\b/i, "plan", "The 12-month simulator arrives with the next Operator run (/refresh)."],
+                                  [/^\/season\b/i, "season", "The stock-now calendar arrives with Monday's vendor run."],
+                                  [/^\/pearls\b/i, "pearls", "Pearl watch reports arrive with Monday's vendor run (set PEARL_SOURCES)."],
                                   [/^\/audits\b/i, "audits", "No open audits yet."],
                                   [/^\/queue\b/i, "queue", "Nothing queued. /deal <link> <line> adds a savings offer."]]) {
     if (rx.test(text)) {
@@ -454,7 +485,7 @@ async function handleEvents(u, env) {
 export async function pushJson(env, body) {
   if (!env.RADAR_KV) return { ok: false, why: "no KV" };
   const saved = [];
-  for (const key of ["floor", "leads", "ready", "audits", "queue", "promo"]) {
+  for (const key of ["floor", "leads", "ready", "audits", "queue", "promo", "radars", "lots", "season", "pearls", "cards", "cash", "plan"]) {
     if (typeof body[key] === "string") { await env.RADAR_KV.put(`push:${key}`, body[key].slice(0, 12000)); saved.push(key); }
   }
   return { ok: true, saved };

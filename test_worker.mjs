@@ -230,5 +230,68 @@ await pushJson(envO, { promo: "🤝 Cross-promo kit" });
 check("/promo shows the kit the Operator pushed", (await reply(om("/promo"), envO, fakeFetch)).text.includes("Cross-promo kit"));
 check("the owner still gets /margin (not queued)", (await reply(om("/margin 549 180 0.4"), envO, fakeFetch)).text.includes("margin"));
 
+// ── v1.82 custom radars ─────────────────────────────────────────────────
+for (const t of ["/radar new FitPack | consumables | bubble wrap, nitrile gloves | budget=50000", "/radar R1 calls 1",
+                 "/radar R1 quote Shree for=\"bubble wrap\" price=240 moq=50 written=yes"]) {
+  const r = await reply(om(t), envO, fakeFetch);
+  check(`owner ${t.slice(0, 18)}… is queued`, r.text.startsWith("✍️ Queued"), r);
+}
+check("/radars before a run explains how to start", (await reply(om("/radars"), envO, fakeFetch)).text.includes("No client radars yet"));
+await pushJson(envO, { radars: "📡 R1 FitPack — day 1 of 14" });
+const rr = await reply(om("/radars"), envO, fakeFetch);
+check("/radars answers from what the Operator pushed (not queued)", rr.text.includes("R1 FitPack") && !rr.text.startsWith("✍️"), rr);
+const strangerRadar = await reply({ message: { chat: { id: 6, type: "private" }, from: { id: 6 }, text: "/radar new X | consumables | a" } }, envO, fakeFetch);
+check("a stranger's /radar is not queued", !strangerRadar.text.includes("Queued"), strangerRadar);
+check("owner help lists the radar commands", (await reply(om("/owner"), envO, fakeFetch)).text.includes("/radars"));
+
+// ── v1.83 lots, calendar, pearl watch ───────────────────────────────────
+const lotBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0xff, 0x00, 0x10]);   // "PK.." + non-text bytes
+const binFetch = async (url, opts) => {
+  url = String(url);
+  if (url.includes("/getFile")) return { json: async () => ({ ok: true, result: { file_path: "documents/lot.xlsx" } }) };
+  if (url.includes("/file/bot")) return { arrayBuffer: async () => lotBytes.buffer, text: async () => "garbled" };
+  return fakeFetch(url, opts);
+};
+const lu = await reply(om(undefined, { document: { file_id: "L1", file_name: "lot.xlsx", file_size: 7 }, caption: "/lot new Pallet | asking=50000" }), envO, binFetch);
+const lkeys = [...envO.RADAR_KV.m.entries()].filter(([k]) => k.startsWith("up:")).map(([, v]) => JSON.parse(v)).filter(v => v.name === "lot.xlsx");
+check("an XLSX lot list with a /lot caption is stored as exact bytes (base64) for the Operator",
+  lu.text.startsWith("📥 Got the lot list") && lkeys.length === 1 && lkeys[0].b64 === Buffer.from(lotBytes).toString("base64") && !lkeys[0].text, [lu, lkeys]);
+const nolot = await reply(om(undefined, { document: { file_id: "L2", file_name: "lot.xlsx", file_size: 7 }, caption: "hello" }), envO, binFetch);
+check("an XLSX without the /lot caption is still not saved", nolot.text.includes("not saved"), nolot);
+check("/lot … is queued", (await reply(om("/lot L1 sold 30 9000"), envO, fakeFetch)).text.startsWith("✍️ Queued"));
+check("/lots, /season, /pearls explain before a run", (await reply(om("/lots"), envO, fakeFetch)).text.includes("No lots yet")
+  && (await reply(om("/season"), envO, fakeFetch)).text.includes("Monday") && (await reply(om("/pearls"), envO, fakeFetch)).text.includes("PEARL_SOURCES"));
+await pushJson(envO, { lots: "🟢 L1 Pallet — BID", season: "📅 Stock-now calendar", pearls: "🔎 Pearl watch" });
+check("/lots, /season, /pearls answer from what was pushed", (await reply(om("/lots"), envO, fakeFetch)).text.includes("L1 Pallet")
+  && (await reply(om("/season"), envO, fakeFetch)).text.includes("Stock-now") && (await reply(om("/pearls"), envO, fakeFetch)).text.includes("Pearl watch"));
+
+// ── v1.84 decision engine ───────────────────────────────────────────────
+check("/decide … is queued for the Operator", (await reply(om("/decide https://www.amazon.in/dp/B09W5PSTBP cost=250"), envO, fakeFetch)).text.startsWith("✍️ Queued"));
+check("/cards explains before a run", (await reply(om("/cards"), envO, fakeFetch)).text.includes("No Decision Cards yet"));
+await pushJson(envO, { cards: "🟢 Milton Flask — GO — TEST BATCH (grade A)" });
+check("/cards answers from what was pushed", (await reply(om("/cards"), envO, fakeFetch)).text.includes("GO — TEST BATCH"));
+_resetIndex();
+const tNo = await reply({ message: { chat: { id: 77, type: "private" }, from: { id: 77 }, text: "/trust" } }, env0, fakeFetch);
+check("/trust for anyone: 'still building' until the daily run publishes a track record", tNo.text.includes("still building"), tNo);
+_resetIndex();
+const ixT = { ...IX, trust: "📊 <b>How often we were right</b> — 86% (412 products)" };
+const fT = async (url, opts = {}) => String(url).includes("api.github.com") ? { status: 200, json: async () => ixT } : fakeFetch(url, opts);
+const tYes = await reply({ message: { chat: { id: 78, type: "private" }, from: { id: 78 }, text: "/trust" } }, env0, fT);
+check("/trust shows the graded record from the index, with the disclosure footer", tYes.text.includes("86% (412 products)") && tYes.text.includes("As an Amazon Associate"), tYes);
+check("help mentions /trust", (await reply({ message: { chat: { id: 79, type: "private" }, from: { id: 79 }, text: "/help" } }, env0, fakeFetch)).text.includes("/trust"));
+_resetIndex();
+
+// ── v1.85 capital guard ─────────────────────────────────────────────────
+for (const t of ["/seed 10000", "/spend 2500 stock B0SAMPLE01 first batch", "/earn 1200 stock B0SAMPLE01 sold 4", "/close stock B0SAMPLE01"]) {
+  check(`owner ${t.split(" ")[0]} is queued`, (await reply(om(t), envO, fakeFetch)).text.startsWith("✍️ Queued"));
+}
+check("/cash and /plan explain before a run", (await reply(om("/cash"), envO, fakeFetch)).text.includes("/seed 10000")
+  && (await reply(om("/plan"), envO, fakeFetch)).text.includes("simulator"));
+await pushJson(envO, { cash: "💰 Cash ₹12,000 of ₹10,000", plan: "📈 12-month simulator — ≥1000× 0.0%" });
+check("/cash and /plan answer from what was pushed", (await reply(om("/cash"), envO, fakeFetch)).text.includes("₹12,000")
+  && (await reply(om("/plan"), envO, fakeFetch)).text.includes("1000×"));
+const strangerSpend = await reply({ message: { chat: { id: 90, type: "private" }, from: { id: 90 }, text: "/spend 100 stock X y" } }, envO, fakeFetch);
+check("a stranger's /spend is not queued", !strangerSpend.text.includes("Queued"));
+
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

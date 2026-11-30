@@ -5,7 +5,7 @@ import os, sys, json, glob, shutil, subprocess, tempfile
 from datetime import timedelta
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp()
-os.environ.update({"BR_OUTPUT_DIR": TMP, "BR_CATEGORIES": "kitchen"})
+os.environ.update({"BR_OUTPUT_DIR": TMP, "BR_CATEGORIES": "kitchen", "SEASON_SOURCING_PER": "0"})   # calculator rows only here
 import openpyxl
 import sourcing as S, calculator as C, trend_fetcher as tf
 ok = True

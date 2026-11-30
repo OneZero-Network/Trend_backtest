@@ -130,6 +130,94 @@ Header renames are handled: quotes typed under an old column name are kept (a bu
 ## v1.10: product-page circuit breaker
 Amazon's captcha rate on product pages rose with each same-day run (0 → 5 → 18 of 30). After **3 captcha'd product pages in a row**, the fetcher stops requesting product pages for that run (`DETAIL_BLOCK_STREAK`), and the admin digest says so. Continuing would deepen the block and risk the list pages, which are the core data. **Run once a day; extra manual runs add no history** (history counts dates, not runs).
 
+## v1.85: Capital Guard + growth simulator — ₹10,000 counted, every bet sized, and the odds of 1000× as a number (30 Nov)
+
+**Why.** With ₹10,000 the way to lose everything is one confident bet: the v1.84 sample card asked for ₹27,500 of
+stock. Nothing tracked the capital itself, and "how likely is 1000×?" had no answer but hope.
+
+| Part | What it does |
+|---|---|
+| **Cash view** (`capital.py`, `CASH` tab) | `/seed 10000`, `/spend <₹> <lane> <ref> <note>`, `/earn …`, `/close stock <ref>`, `/withdraw`. Audit fees (AUDITS), affiliate earnings (MONEY) and lots (LOTS) are added automatically — never typed twice. `/cash` and the Live Floor show cash, the multiple, each lane's net and open bets. |
+| **Rules** | One bet ≤ **30% of cash** · **20% of the seed** never goes into stock or lots · **2 open bets** at most · **net** realised losses ≥ **40% of the seed** freeze stock and lots (services carry on; fresh money via `/seed` unfreezes). A stock bet needs a reference so it can be closed and graded. |
+| **Cards and lots obey them** | A Decision Card cuts the first batch to what the next-bet limit can buy (expected profit and the re-order rule follow the cut); a supplier minimum above it → **NO — OVER BUDGET** with the paid-sample size to ask for; no bet allowed → **HOLD — CAPITAL RULE**. A good lot over the limit → PASS, "offer it to a client radar or a dealer". |
+| **Simulator** (`simulate.py`, `/plan`) | 5,000 simulated years under the rules and one person's capacity: cash P10/median/P90, chance of ≥2×/10×/100×/1000×, the same **if no audit sells**, median by lane, which lever moves it most, and what 1000× would need. Our own closed bets, paid audits and affiliate run-rate replace the assumptions as soon as they exist; every assumption is printed. |
+
+**What it says today (assumptions, 0 closed bets, 0 paid audits):** 1000× in 12 months 0.0% (it needs ~₹8.3 lakh
+profit a month — ~83 audits a month). With the assumed audit ramp, median ~₹1.3 lakh; **if no audit sells, median
+~₹5,000 and 85% end below ₹10,000.** The lever is services (+1 audit a month ≈ +₹1.1 lakh median), not stock.
+
+## v1.84: Decision Engine — graded signals, a claims ledger, and a Decision Card for every product (29 Nov)
+
+**Why.** Meta's edge is not the number of things it measures; it is that every prediction meets an outcome and the
+system learns from the misses. Our version: free outcomes arrive every day (does a product stay on its list?), so
+every signal can be graded; money decisions are rule-based until real lots and pilots have closed.
+
+| Part | What it does | Why you can trust it |
+|---|---|---|
+| **Scoreboard** (`scoreboard.py`, daily) | Grades 'lasting' and 'slipping' on the last 30 days that have a 14-day outcome, against simple rules: "on the list 7+ of 14 days", "top 20 today", and all products. Verdict per signal: **beats / no better yet / worse**. Writes `SCOREBOARD`, adds the track record to the morning digest and the Live Floor. | Decisions use only data up to that day (tested: scrambling later data changes nothing). Intervals count unique products, not item-days. A missed fetch is never a miss. |
+| **Claims ledger** (`ledger.py`, `PREDICTIONS` tab) | Records what we actually said — the bot's 'lasting' lists, exit warnings, every GO card, every bought lot's predicted sell-through — with the probability the scoreboard gave that day, the date it resolves and the model version. Grades each one automatically. Summary: right %, what we said, the gap, Brier score. | Append-only: a graded row is never changed. Duplicates of an open claim are not recorded. Unobservable outcomes are "unresolvable", never counted. |
+| **Decision Card** (`decision.py`, `/decide <link> [cost=]`, 5 a night in `/cards`) | 1 What (state + that signal's track record + season + certification) · 2 How many (listing units/month from 'bought in past month' anchors; your share as a range) · 3 From whom (written quote > your cost > IndiaMART listed > none) · 4 How much (newsvendor: best quantity, a first batch, cash, **expected profit**; a supplier minimum above the best quantity is judged on expected profit — negotiate or pass) · 5 Until when (order-by date from the season and lead time; otherwise re-check in 14 days) · 6 Where (profit per unit on Amazon's 2026 fees, Meesho, local, B2B — with delivery) · 7 Risk. | Graded A measured · B estimated · C thin · D none; the verdict is only as strong as the weakest of demand, units and cost. **GO needs a written quote.** No unit number without anchors. |
+| **/trust** (public, bot) | "Products we called 'lasting' were still on the list 14 days later X% of the time (n products, dates); all products Y%; better / not yet better than the simple rule." | Published only when the evidence is enough; otherwise "still building". This is also the ASCI substantiation for the word "lasting". |
+
+**Delivery costs** (ASSUMED ₹70 Meesho, ₹40 local, ₹10 B2B per unit) are now charged in the Lot Valuer and the cards,
+so marketplaces without Amazon's fees no longer look falsely cheaper.
+
+**Switch it on:** deploy the Worker (`/decide`, `/cards`, `/trust`). Nothing else: the scoreboard and ledger start on
+the next daily run; GO claims start with the first card.
+
+## v1.83: Pearl Hunter — value the lot, not the listing; buy ahead of the season; watch public notices (29 Nov)
+
+**Why.** "A container sold at X that resells at X+1" is usually priced right once every cost is counted: an
+importer abandons cargo when duty and compliance cost more than the goods. The edge is valuation — we know what keeps
+selling. Three tools, plus the guards that stop them from flattering a deal.
+
+| Tool | What it does | Reverse-logic guards |
+|---|---|---|
+| **Lot Valuer** (`lots.py`) — `/lot new …` + one line per item, or a CSV / XLSX / PDF with that as the caption | Each line matched to our lists → resale × condition × channel, minus channel fees (Amazon: the 2026 fee model), repair, unsold stock at 10% salvage. Then GST on the price (unless reclaimed), handling, freight and 2%/month for tied-up money → **walk-away price** at 25% margin, break-even, profit at the asking price and if 25% fewer sell. A live-formula `.xlsx` (same numbers as the code, checked in LibreOffice). | Unseen units: source condition −15%. Unmatched with MRP: half MRP; with neither: zero. >40% of value on guesses → CHECK. >30% needing a BIS/ISI mark check (toys, electronics) → CHECK until you inspect. One item >40% of value → said. Off-season goods → sell-through cut, next date named. Returns/customs stock defaults to local/WhatsApp/dealers: listing open-box as new on Amazon/Meesho misdescribes it. |
+| **Outcomes and learning** | `/lot L1 won <₹>` states the **stop rule at purchase**: by day 30, 60% of units sold and 15% real margin, or no next lot (it tops the Live Floor's *Today*). `sold`, `cost`, `close` record what happened. After 3 closed lots, sell-through is scaled by actual ÷ predicted (bounded 0.5–1.2). | The valuer says "assumption until 3 lots close" until then. |
+| **Client match** | A lot line matching an open client radar says so ("📡 R1 FitPack wants some of this") — sell it on to a paying client instead of holding it. | — |
+| **Lot Check for others** | `/lot L1 set client=… email=…` then `/lot L1 send` emails a plain report (no commands). Sell it like the audit, outside Telegram (Stars rule). | You always read it first. |
+| **Stock-now calendar** (`season_buy.py`, Mondays, `/season`) | Events 45–120 days out = buy window, with the order-by date; per family: 5-year Google Trends peak month and size (cached), IndiaMART cost (one search per family, `S\|event\|family`), the trap (banned manja, toy QCO, FSSAI, BIS). | Our history is 60 days, so the size comes from Trends, labelled; the selling price is never invented — it shows on the lists ~30 days before. |
+| **Pearl watch** (`pearl_watch.py`, Mondays, `/pearls`) | Public notice pages you list in `PEARL_SOURCES` → new auction / disposal PDFs → lines with your words (default list + open radars' families), EMD, inspection and auction dates, "may sell below reserve" (4th auction). | Vehicles-for-scrappers, recycler-only scrap and re-export lots are skipped with the reason. Scanned PDFs are said so. Never a login or captcha. A notice is a lead; forward it to `/lot`. |
+
+**Switch it on:** deploy the Worker (it now accepts XLSX/PDF lot lists when the caption starts with `/lot`). Optional
+variables: `PEARL_SOURCES` (public notice pages, comma-separated), `PEARL_WORDS`, `SEASON_SOURCING_PER` (4).
+`operator.yml` and `vendor.yml` install `pdfplumber`; `vendor.yml` also tries `pytrends` and now has 20 minutes.
+
+## v1.82: Custom Radar — a client's own Radar on our data: find, track, analyse, insight (29 Nov)
+
+**Why.** A client asked for a Radar for their business model (B2B brokerage, consumables supply, refurbished IT or
+local services). Reverse logic first: a Radar for someone else only helps if it reads *their* categories, prices the
+product the way *they* sell it (to a business, below Amazon), counts the cost of credit, and refuses to call silence
+"no demand". `custom_radar.py` does that on the data the machine already collects.
+
+| Step | What happens |
+|---|---|
+| **Find** | The client's product families (keywords) are matched on every list we track (all words, plurals folded). Their model's categories join the daily fetch while the radar is open (consumables / brokerage: Industrial & Scientific, Office Products; refurb: Computers; at most 4 extra). One IndiaMART search per family, by the generic words, keyed `R1\|keyword` — your calculator never sees it. |
+| **Track** | Each report writes a row per family to `RADAR_LOG`, so the next one says what changed (`BUILDING → QUOTE`, lasting +2). Written supplier quotes are logged per family (`/radar R1 quote …`) in the same `QUOTES` tab as audits. |
+| **Analyse** | Margin = selling to a business at 90% of Amazon's ex-GST price, buying at the supplier price + freight (written quote beats listed price). A supplier price under 10% or over 100% of Amazon's is a pack-size problem, not a margin. **Capital ceiling**: what the budget can carry a month at the client's credit terms, and if buyers pay twice as late. Brokerage: commission per ₹1 lakh and orders needed to earn back the budget. Refurb: CPCB registration cost vs margin per unit. Services: honestly "not visible". |
+| **Insight** | Verdict per family — 🟢 PURSUE · 🟡 TEST · 🧾 QUOTE · 👀 WATCH · ⏳ BUILDING (with the date) · 🔴 DROP · ⚪ NO DATA ("not visible here", never "no demand"). A 14-day pilot scored only on **written** quotes (5 lines ≥20%) and **buyer calls** (3), with the stop rule agreed up front. Next steps in two versions: yours (with commands) and the client's (none). The rules that cost money: the 45-day MSME rule does **not** cover traders; GSTIN for B2B; BIS flags; CPCB refurbisher registration; margin-scheme GST; Udyam service providers *are* covered. |
+
+**Public stays public.** Client categories go to a separate `RADAR_SIGNALS` tab; the channel, the shopper bot, the
+weekly roundup and your calculator read `TREND_SIGNALS`, which keeps only your configured categories.
+
+**Owner commands (bot):** `/radar new <client> | consumables · brokerage · refurb · service | kw1, kw2 [| budget=50000
+terms=45 lead=7 freight=6 sell=90 email=… city=…]` · `/radar R1 set …` · `add` / `drop <keyword>` · `calls 1` ·
+`quote <supplier> for="<keyword>" price= moq= [freight= written=yes]` · `paid` · `send` · `pause` / `active` / `close` ·
+`/radar list` · `/radars` (tonight's view). The Live Floor shows each radar and puts its next step in *Today*.
+
+**Who sees what, when.** Every night: you (Live Floor, `/radars`). Mondays: you get each radar's report as a file.
+The client gets it only after you have sent the first one yourself (`/radar R1 send`) and marked it paid — then every
+Monday by email (SMTP), or to you to forward. Charge with the existing category audit (`/audit new … | category`, ₹20,000).
+
+**Switch it on:** the `AFFILIATE_SHEET_ID` secret is now passed to the daily fetch and the IndiaMART run (they read
+`CUSTOM_RADARS`). Optional variable `RADAR_SOURCING_PER` (5). Amazon.in slugs `industrial` and `office` are taken from
+the store URLs; the first daily run logs a category that returns nothing.
+
+**Limits, stated in every client report:** Amazon ranks show what keeps selling, not units; factory procurement is
+mostly invisible to Amazon lists; listed IndiaMART prices are not quotes; capital ceilings are not forecasts; not legal
+or tax advice.
+
 ## v1.81: what rivals have that we may legally copy, a gate before every public post, the calculator on 2026 fees (26 Nov)
 
 **Why.** Research across PriceHistory, BuyHatke, Keepa, DesiDime, CashKaro/EarnKaro, Helium 10, Jungle Scout and the

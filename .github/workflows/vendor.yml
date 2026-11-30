@@ -14,13 +14,15 @@ concurrency:
 jobs:
   vendor:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20                 # v1.83: 5-year Trends sizes + public notice PDFs
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install requests pandas beautifulsoup4 gspread google-auth openpyxl
+      - run: |
+          pip install requests pandas beautifulsoup4 gspread google-auth openpyxl pdfplumber
+          pip install pytrends || echo "pytrends failed — calendar sizes skipped"
       - name: Vendor run
         env:
           BR_MODE:             vendor
@@ -28,6 +30,8 @@ jobs:
           GOOGLE_CREDS_JSON:   ${{ secrets.GOOGLE_CREDS_JSON }}
           GOOGLE_SHEET_ID:     ${{ secrets.GOOGLE_SHEET_ID }}
           AFFILIATE_SHEET_ID:  ${{ secrets.AFFILIATE_SHEET_ID }}
+          PEARL_SOURCES:       ${{ vars.PEARL_SOURCES }}     # v1.83: public auction-notice pages, comma-separated
+          PEARL_WORDS:         ${{ vars.PEARL_WORDS }}       # optional: words to look for (default list in pearl_watch.py)
           TELEGRAM_BOT_TOKEN:  ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID:    ${{ secrets.TELEGRAM_CHAT_ID }}
           AFFILIATE_TAG:       ${{ secrets.AFFILIATE_TAG }}

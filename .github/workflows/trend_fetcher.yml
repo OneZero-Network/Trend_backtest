@@ -41,6 +41,7 @@ jobs:
         env:
           GOOGLE_CREDS_JSON:  ${{ secrets.GOOGLE_CREDS_JSON }}
           GOOGLE_SHEET_ID:    ${{ secrets.GOOGLE_SHEET_ID }}
+          AFFILIATE_SHEET_ID: ${{ secrets.AFFILIATE_SHEET_ID }}   # v1.82: where CUSTOM_RADARS lives (client categories, family searches)
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID }}
           BR_CATEGORIES:      ${{ vars.BR_CATEGORIES }}
